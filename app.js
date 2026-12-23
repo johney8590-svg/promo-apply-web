@@ -119,7 +119,7 @@ async function api(action,payload){
 }
 async function syncFromCloud(){
   if(!API_URL||role!=="admin")return;
-  try{ cases=await api("list"); save(); refreshAll(); }
+  try{ cases=await api("list"); save(); refreshAll(); openPendingCase(); }
   catch(e){ console.warn("雲端同步失敗，改用本機快取",e); toast("⚠ 雲端連線失敗，顯示本機資料"); }
 }
 async function loadCatalog(){
@@ -180,7 +180,7 @@ function fillStoreSelect(el,ph){
 /* 重新填入門市下拉（雲端門市清單載入或管理頁存檔後），盡量保留目前選取值 */
 function refillStoreSelects(){
   if(typeof f_store!=="undefined"){const v=f_store.value;fillStoreSelect(f_store,"— 選擇門市 —");if(STORES.includes(v))f_store.value=v;}
-  if(typeof q_store!=="undefined"){const v=q_store.value;fillStoreSelect(q_store,"全部門市");q_store.value=STORES.includes(v)?v:"";}
+  if(typeof q_store!=="undefined"){const v=q_store.value;fillStoreSelect(q_store,PAGE_MODE==="admin"?"全部門市":"— 選擇門市 —");q_store.value=STORES.includes(v)?v:"";}
 }
 
 /* 選門市時直接帶入該門市的電話（來源＝門店資料表）；門市要改再自己改。
@@ -220,7 +220,7 @@ function parseNum(s){const m=String(s==null?"":s).replace(/,/g,"").match(/\d+(\.
 
 /* ====== 初始化下拉 ====== */
 fillStoreSelect(f_store,"— 選擇門市 —");
-fillStoreSelect(q_store,"全部門市"); q_store.value="";
+fillStoreSelect(q_store,PAGE_MODE==="admin"?"全部門市":"— 選擇門市 —"); q_store.value="";
 f_date.value=today();
 
 /* ====== 品項列（repeater）====== */
@@ -574,17 +574,32 @@ async function doSubmit(items,signatureDataUrl,remitDataUrl){
     status:0,quote:"",actual:"",adminNote:"",createdAt:new Date().toISOString()
   };
   if(API_URL){
+    if(SUBMIT_COOLDOWN){toast("剛送出過，請稍候再送（避免重複送件）");return;}
+    if(!SUBMIT_CID)SUBMIT_CID="p"+Date.now().toString(36)+Math.random().toString(36).slice(2,10);   // 同一次送出重按也只會建立一筆
+    const cid=SUBMIT_CID;
     submitBtn.disabled=true;submitBtn.textContent="送出中…";
+    NX.loading("申請送出中",["正在上傳圖檔並建立申請…","正在通知總部並寄出受理信…","圖檔較多時需要久一點，請不要關閉畫面…"]);
+    let saved=null,errMsg="";
     try{
-      const saved=await api("create",{case:{applyDate:c.applyDate,dept:c.dept,region:c.region,store:c.store,
+      saved=await api("create",{cid,case:{applyDate:c.applyDate,dept:c.dept,region:c.region,store:c.store,
         supervisor:c.supervisor,phone:c.phone,items:c.items,pos:c.pos,signature:signatureDataUrl,remit:remitDataUrl}});
-      cases.unshift(saved);save();resetForm();refreshAll();   // saved 由後端回傳，圖檔已抽離，本機快取輕量
-      toast("已送出申請（已存雲端）　"+saved.caseNo);
     }catch(e){
-      console.warn("雲端送出失敗，暫存本機",e);cases.unshift(stripBig(c));
-      if(!save()){cases.shift();toast("⚠ 雲端送出失敗，且本機空間已滿");}
-      else{resetForm();refreshAll();toast("⚠ 雲端送出失敗，已暫存本機："+c.caseNo);}
-    }finally{ submitBtn.disabled=false;submitBtn.textContent="送出申請"; }
+      errMsg=e.message||"連線中斷"; console.warn("送出失敗，確認是否其實已建立",e);
+      for(let t=0;t<3&&!saved;t++){   // 連線中斷時案件可能其實已成立：用同一個 cid 查，避免重按變兩筆
+        await new Promise(r=>setTimeout(r,2500));
+        try{const r=await api("submitStatus",{cid});if(r&&r.found)saved=r.case;}catch(e2){}
+      }
+    }
+    submitBtn.disabled=false;submitBtn.textContent="送出申請";
+    if(saved){
+      const m=saved.mail||null; SUBMIT_CID=""; startSubmitCooldown();
+      MINE_STORE=saved.store; resetForm();
+      NX.done({title:saved.duplicate?"這筆申請先前已成立":"申請已成立",sub:"案號 "+saved.caseNo,
+        rows:m?mailRows(m,"受理信"):[{ok:1,title:"申請已送達總部",sub:"通知結果請稍後到「我的案件」查看"}]});
+    }else{
+      NX.done({bad:true,title:"送出失敗，申請沒有成立",sub:"原因："+errMsg,
+        rows:[{ok:0,title:"請確認網路後再按一次「送出申請」",sub:"填好的內容都還在，不會重複建立。"}]});
+    }
     return;
   }
   cases.unshift(stripBig(c));
@@ -592,11 +607,78 @@ async function doSubmit(items,signatureDataUrl,remitDataUrl){
   resetForm();refreshAll();
   toast("已送出申請　"+c.caseNo);
 }
+let SUBMIT_COOLDOWN=false,SUBMIT_CID="";
+function startSubmitCooldown(){
+  SUBMIT_COOLDOWN=true;let n=10;submitBtn.disabled=true;submitBtn.textContent="已送出（"+n+" 秒）";
+  const t=setInterval(()=>{n--;if(n<=0){clearInterval(t);SUBMIT_COOLDOWN=false;submitBtn.disabled=false;submitBtn.textContent="送出申請";}else submitBtn.textContent="已送出（"+n+" 秒）";},1000);
+}
+/* 通知結果 → 彈窗列（信寄到哪、LINE 有沒有推成功）*/
+function lineRows(m){
+  if(!m||!m.line)return [];
+  return [m.line.ok?{ok:1,title:"已推播 LINE 群組",sub:"督導與總部人員請看 LINE"}:{ok:0,title:"LINE 群組沒有推播成功",sub:"原因："+nxReason(m.line.reason)}];
+}
+function mailRows(m,what){
+  if(!m)return [];
+  return [m.emailed?{ok:1,title:"已寄"+what+"給門市",sub:m.to}:{ok:0,title:what+"沒有寄出",sub:"原因："+nxReason(m.reason)}].concat(lineRows(m));
+}
 resetBtn.addEventListener("click",resetForm);
 function resetForm(){
   f_store.value="";f_phone.value="";lastAutoPhone="";f_date.value=today();
   itemRows=[blankRow()];renderItems();
 }
+
+/* ====== 彈窗提示（與物料異常／修繕同一套）====== */
+var NX=(function(){
+  var ov,box,stepEl,timers=[],busy=false;
+  function h(tag,css,txt){var e=document.createElement(tag);if(css)e.style.cssText=css;if(txt!=null)e.textContent=txt;return e}
+  function ensure(){
+    if(ov)return;
+    var st=document.createElement('style');st.textContent='@keyframes nxspin{to{transform:rotate(360deg)}}';document.head.appendChild(st);
+    ov=h('div','position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:9999;display:none;align-items:center;justify-content:center;padding:16px');
+    box=h('div','background:#fff;color:#2c2c2c;border-radius:12px;width:100%;max-width:400px;max-height:88vh;overflow:auto;padding:22px 20px 18px;font-size:15px;line-height:1.6;text-align:left');
+    ov.appendChild(box);document.body.appendChild(ov);
+    window.addEventListener('beforeunload',function(e){if(busy){e.preventDefault();e.returnValue='';}});
+    document.addEventListener('keydown',function(e){if(ov.style.display!=='none'&&e.key==='Escape'){e.stopPropagation();e.preventDefault();}},true);
+  }
+  function reset(){timers.forEach(clearTimeout);timers=[];box.textContent='';stepEl=null;}
+  function close(){if(!ov)return;reset();busy=false;ov.style.display='none';}
+  function loading(title,steps){
+    ensure();reset();busy=true;
+    var w=h('div','text-align:center;padding:14px 0 8px');
+    w.appendChild(h('div','width:38px;height:38px;border-radius:50%;border:3px solid #dfe5da;border-top-color:#2D5016;animation:nxspin .9s linear infinite;margin:0 auto 14px'));
+    w.appendChild(h('div','font-size:17px;font-weight:700;margin-bottom:6px',title));
+    w.appendChild(h('div','color:#c0392b;font-weight:700;margin-bottom:12px','⚠ 請勿關閉或離開此頁面'));
+    steps=steps||[];stepEl=h('div','font-size:13.5px;color:#6b6b6b',steps[0]||'處理中，請稍候…');w.appendChild(stepEl);
+    box.appendChild(w);ov.style.display='flex';
+    steps.slice(1).forEach(function(s,i){timers.push(setTimeout(function(){if(stepEl)stepEl.textContent=s},[6000,20000,40000][i]||60000))});
+  }
+  function step(t){if(stepEl)stepEl.textContent=t}
+  // o:{bad,title,sub,rows:[{ok:1|0|-1,title,sub}],foot,buttons:[{label,primary,onClick}]}
+  function done(o){
+    ensure();reset();busy=false;
+    var hd=h('div','display:flex;align-items:center;gap:10px;margin-bottom:4px');
+    hd.appendChild(h('div','flex:none;width:28px;height:28px;border-radius:50%;color:#fff;font-weight:700;display:flex;align-items:center;justify-content:center;background:'+(o.bad?'#c0392b':'#2D5016'),o.bad?'!':'✓'));
+    hd.appendChild(h('div','font-size:18px;font-weight:700',o.title));box.appendChild(hd);
+    if(o.sub)box.appendChild(h('div','color:#6b6b6b;margin:0 0 10px;white-space:pre-line',o.sub));
+    (o.rows||[]).forEach(function(r){
+      var row=h('div','display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-top:1px solid #e8e8e8');
+      row.appendChild(h('div','flex:none;width:20px;text-align:center;font-weight:700;color:'+(r.ok>0?'#2D5016':(r.ok<0?'#8a6d00':'#c0392b')),r.ok>0?'✓':(r.ok<0?'…':'⚠')));
+      var b=h('div','min-width:0');b.appendChild(h('div','',r.title));
+      if(r.sub)b.appendChild(h('div','font-size:13px;color:#6b6b6b;word-break:break-all;white-space:pre-line',r.sub));
+      row.appendChild(b);box.appendChild(row);
+    });
+    if(o.foot)box.appendChild(h('div','font-size:13px;color:#6b6b6b;margin:12px 0 0;white-space:pre-line',o.foot));
+    var bar=h('div','display:flex;gap:10px;margin-top:16px');
+    (o.buttons&&o.buttons.length?o.buttons:[{label:'我知道了',primary:1}]).forEach(function(bt){
+      var b=h('button','flex:1;min-height:44px;border-radius:6px;font-size:15px;font-weight:700;cursor:pointer;'+(bt.primary?'background:#2D5016;color:#fff;border:1px solid #2D5016':'background:#fff;color:#2D5016;border:1px solid #2D5016'),bt.label);
+      b.type='button';b.onclick=function(){close();if(bt.onClick)bt.onClick();};bar.appendChild(b);
+    });
+    box.appendChild(bar);ov.style.display='flex';
+  }
+  return {loading:loading,step:step,done:done,close:close};
+})();
+// 寄信失敗原因 → 門市看得懂的說法
+function nxReason(s){s=String(s||'');return /send_mail|權限|permission|authoriz/i.test(s)?'系統寄信權限未開啟，請通知總部':(s||'原因不明');}
 
 /* ====== 清單 ====== */
 let sortKey="createdAt",sortDir=-1;
@@ -617,7 +699,20 @@ function itemSummary(c){
   const first=c.items[0]?c.items[0].item:"—";
   return esc(first)+(c.items.length>1?` 等 ${c.items.length} 項`:"");
 }
+let MINE_STORE="",MINE_WANT="";
+async function loadMine(){
+  if(role==="admin"||!API_URL)return;
+  const st=q_store.value; MINE_STORE=st;
+  if(!st){cases=[];renderList();return;}
+  caseBody.innerHTML=`<tr><td colspan="7"><div class="empty">讀取中…</div></td></tr>`;
+  try{ const list=await api("listMine",{store:st}); if(q_store.value!==st)return; cases=list; }
+  catch(e){ cases=[]; toast("⚠ 讀取失敗，請確認網路後再試"); }
+  renderList();
+  if(MINE_WANT){ const i=cases.findIndex(c=>c.caseNo===MINE_WANT); MINE_WANT=""; if(i>=0)openCase(i); }
+}
+q_store.addEventListener("change",loadMine);
 function renderList(){
+  if(role!=="admin"&&API_URL&&!q_store.value){caseBody.innerHTML=`<tr><td colspan="7"><div class="empty">請先選擇門市，查看本店的申請與處理進度</div></td></tr>`;return}
   const rows=filtered();
   if(!rows.length){caseBody.innerHTML=`<tr><td colspan="7"><div class="empty">尚無符合的申請案件</div></td></tr>`;return}
   caseBody.innerHTML=rows.map(c=>{
@@ -823,12 +918,16 @@ async function saveCase(idx){
     c.items=itemsPayload;
     c.amount=itemsPayload.reduce((a,it)=>a+Number(it.unitPrice||0),0);
   }
+  let upMail=null;
   if(API_URL){
-    try{ await api("update",{caseNo:c.caseNo,status:c.status,quote:c.quote,actual:c.actual,adminNote:c.adminNote,pos:c.pos,items:itemsPayload}); }
-    catch(e){ console.warn("雲端更新失敗",e); toast("⚠ 雲端更新失敗，已暫存本機"); }
+    NX.loading("儲存中",["正在儲存案件…","進度有變更時會寄信通知門市並推播 LINE…"]);
+    try{ const up=await api("update",{caseNo:c.caseNo,status:c.status,quote:c.quote,actual:c.actual,adminNote:c.adminNote,pos:c.pos,items:itemsPayload}); upMail=up&&up.mail; }
+    catch(e){ console.warn("雲端更新失敗",e); NX.close(); toast("⚠ 雲端更新失敗，已暫存本機"); }
   }
-  if(!save()){toast("⚠ 儲存失敗：本機空間已滿");return;}
-  refreshAll();closeModal();toast("已更新　"+c.caseNo);
+  if(!save()){NX.close();toast("⚠ 儲存失敗：本機空間已滿");return;}
+  refreshAll();closeModal();
+  if(upMail) NX.done({title:"已儲存，進度改為「"+STATUS[c.status]+"」",sub:"案號 "+c.caseNo,rows:mailRows(upMail,"通知信")});
+  else{ NX.close(); toast("已更新　"+c.caseNo); }
 }
 async function delCase(idx){
   const c=cases[idx];
@@ -1355,7 +1454,7 @@ function applyRoleUI(){
   adminOnly.forEach(t=>{document.querySelector(`[data-tab="${t}"]`).style.display=role==="admin"?"":"none";});
   document.getElementById("demoBanner");
   roleHintList.textContent=role==="admin"
-    ?"管理端可在此更新處理進度、設計部報價與實際金額。":"門市夥伴可檢視自己送出的申請與處理進度（處理欄位唯讀）。";
+    ?"管理端可在此更新處理進度、設計部報價與實際金額。":"選擇門市，查看本店送出的申請與處理進度。";
   const active=document.querySelector("nav button.active");
   if(role!=="admin"&&active&&adminOnly.includes(active.dataset.tab))document.querySelector('[data-tab="apply"]').click();
 }
@@ -1389,6 +1488,7 @@ async function enterAdminDirect(){
   }
   setRole("admin"); refreshAll();
   const lt=document.querySelector('[data-tab="list"]'); if(lt)lt.click();
+  openPendingCase();
 }
 roleSwitch.querySelectorAll("button").forEach(b=>b.addEventListener("click",()=>{
   const target=b.dataset.role;
@@ -1424,12 +1524,30 @@ if(PAGE_MODE==="admin"){
   demoBanner.textContent="　總部管理頁：可直接檢視全門市案件、更新進度與各項設定（門市申請請改用門市申請頁）。";
   enterAdminDirect();
 }else{
-  demoBanner.textContent="　門市夥伴：填寫「申請資訊」與「文宣輸出物」，完成電子簽名與匯款明細上傳後即可送出；案件清單可查看自己的申請進度。";
+  demoBanner.textContent="　門市夥伴：填寫「申請資訊」與「文宣輸出物」，完成電子簽名與匯款明細上傳後即可送出；送出後可到「我的案件」查看處理進度。";
 }
 applyRoleUI();
+if(PAGE_MODE!=="admin"&&API_URL){ cases=[]; const lt=document.querySelector('nav [data-tab="list"]'); if(lt){lt.textContent="我的案件";lt.addEventListener("click",()=>{ if(MINE_STORE&&[...q_store.options].some(o=>o.value===MINE_STORE)&&q_store.value!==MINE_STORE){q_store.value=MINE_STORE;} loadMine(); });}
+  const h2=document.querySelector("#view-list h2"); if(h2)h2.textContent="我的案件"; }
 renderList();
+/* 通知連結：門市信 index.html?tab=mine&store=門市&no=案號；LINE 卡片 admin.html?case=案號 → 直接打開該案件 */
+const URL_Q=new URLSearchParams(location.search);
+let PENDING_CASE=PAGE_MODE==="admin"?(URL_Q.get("case")||""):"";
+function openPendingCase(){
+  if(!PENDING_CASE||role!=="admin")return;
+  const no=PENDING_CASE,i=cases.findIndex(c=>c.caseNo===no);
+  if(i<0)return;                       // 清單還沒載完：等下一次同步再試
+  PENDING_CASE=""; document.querySelector('[data-tab="list"]').click(); openCase(i);
+}
+function openMineLink(){
+  if(PAGE_MODE==="admin"||URL_Q.get("tab")!=="mine")return;
+  const st=URL_Q.get("store")||""; MINE_WANT=URL_Q.get("no")||"";
+  document.querySelector('[data-tab="list"]').click();
+  if(st&&[...q_store.options].some(o=>o.value===st)){ q_store.value=st; loadMine(); }
+}
 (async function initData(){
   // 三個雲端載入一起跑、全部結束後只渲染一次，避免載入中重建表單導致使用者輸入失焦／被重置
   await Promise.allSettled([loadCatalog(),loadFieldConfig(),loadOptions(),loadStores()]);
   renderItems();
+  openMineLink();
 })();
